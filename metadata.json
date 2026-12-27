@@ -1,0 +1,6 @@
+{
+  "name": "베이블레이드 아레나",
+  "description": "폭전슛, 메탈 파이트, 버스트, 베이블레이드 X 4세대 67종 팽이와 23종 발사기로 펼치는 실시간 팽이 배틀 게임",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

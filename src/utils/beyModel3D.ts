@@ -215,6 +215,37 @@ function createChipTexture(bey: BeybladeData): THREE.CanvasTexture {
   return tex;
 }
 
+function createToonGradientMap(): THREE.DataTexture {
+  // 3-step anime cel shading ramp (deep shadow -> midtone -> bright highlight)
+  const data = new Uint8Array([
+    96, 96, 96, 255,
+    182, 182, 182, 255,
+    255, 255, 255, 255,
+  ]);
+  const tex = new THREE.DataTexture(data, 3, 1, THREE.RGBAFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function addInkOutline(
+  parent: THREE.Mesh,
+  scale: number,
+  materials: THREE.Material[],
+  color = '#070B14'
+) {
+  const mat = new THREE.MeshBasicMaterial({
+    color,
+    side: THREE.BackSide,
+  });
+  const outline = new THREE.Mesh(parent.geometry, mat);
+  outline.scale.setScalar(scale);
+  parent.add(outline);
+  materials.push(mat);
+}
+
 export function buildBeyModel3D(
   bey: BeybladeData,
   sideColorHex: string,
@@ -227,50 +258,51 @@ export function buildBeyModel3D(
   const materials: THREE.Material[] = [];
   const geometries: THREE.BufferGeometry[] = [];
   const textures: THREE.Texture[] = [];
+  const gradientMap = createToonGradientMap();
+  textures.push(gradientMap);
   const outerR = 1.05 + (bey.stats.weight - 75) * 0.004;
 
   // 1. Performance Tip / Driver (bottom pivot y = 0 sits flush on bowl)
   const tipGeo = createTipGeometry(bey.type);
-  const tipMat = new THREE.MeshStandardMaterial({
-    color: bey.type === 'ATTACK' ? '#0F172A' : bey.palette.secondary,
-    roughness: 0.68,
-    metalness: 0.12,
+  const tipMat = new THREE.MeshToonMaterial({
+    color: bey.type === 'ATTACK' ? '#1E293B' : bey.palette.secondary,
+    gradientMap,
   });
   const tipMesh = new THREE.Mesh(tipGeo, tipMat);
   tipMesh.castShadow = true;
+  addInkOutline(tipMesh, 1.06, materials);
   spinGroup.add(tipMesh);
   geometries.push(tipGeo);
   materials.push(tipMat);
 
   // 2. Forged Metal Weight Disc
   const discGeo = new THREE.CylinderGeometry(outerR * 0.86, outerR * 0.78, 0.24, 12);
-  const discMat = new THREE.MeshStandardMaterial({
+  const discMat = new THREE.MeshToonMaterial({
     color: bey.palette.metal,
-    metalness: 0.92,
-    roughness: 0.22,
+    gradientMap,
   });
   const discMesh = new THREE.Mesh(discGeo, discMat);
   discMesh.position.y = 0.5;
   discMesh.castShadow = true;
   discMesh.receiveShadow = true;
+  addInkOutline(discMesh, 1.045, materials);
   spinGroup.add(discMesh);
   geometries.push(discGeo);
   materials.push(discMat);
 
   // 3. Main Blade / Fusion Wheel / Layer (Extruded beveled silhouette!)
   const bladeGeo = createBladeShapeGeometry(bey, outerR);
-  const isMetalGen = bey.generation === 'METAL' || bey.generation === 'X';
-  const bladeMat = new THREE.MeshStandardMaterial({
+  const bladeMat = new THREE.MeshToonMaterial({
     color: bey.palette.primary,
-    metalness: isMetalGen ? 0.85 : 0.42,
-    roughness: isMetalGen ? 0.2 : 0.34,
+    gradientMap,
     emissive: new THREE.Color(bey.palette.primary),
-    emissiveIntensity: 0.015,
+    emissiveIntensity: 0.03,
   });
   const bladeMesh = new THREE.Mesh(bladeGeo, bladeMat);
   bladeMesh.position.y = 0.72;
   bladeMesh.castShadow = true;
   bladeMesh.receiveShadow = true;
+  addInkOutline(bladeMesh, 1.055, materials);
   spinGroup.add(bladeMesh);
   geometries.push(bladeGeo);
   materials.push(bladeMat);
@@ -278,12 +310,11 @@ export function buildBeyModel3D(
   // 4. Secondary Metallic Rim / Accent Ring
   const ringGeo = new THREE.TorusGeometry(outerR * 0.68, 0.068, 10, 28);
   ringGeo.rotateX(Math.PI / 2);
-  const ringMat = new THREE.MeshStandardMaterial({
+  const ringMat = new THREE.MeshToonMaterial({
     color: bey.palette.accent,
-    metalness: 0.82,
-    roughness: 0.18,
+    gradientMap,
     emissive: new THREE.Color(bey.palette.accent),
-    emissiveIntensity: 0.08,
+    emissiveIntensity: 0.09,
   });
   const ringMesh = new THREE.Mesh(ringGeo, ringMat);
   ringMesh.position.y = 0.88;
@@ -291,14 +322,13 @@ export function buildBeyModel3D(
   geometries.push(ringGeo);
   materials.push(ringMat);
 
-  // 5. Center Energy Layer Dome (Glossy translucent polycarbonate look)
+  // 5. Center Energy Layer Dome (Crisp anime polycarbonate look)
   const energyGeo = new THREE.CylinderGeometry(outerR * 0.54, outerR * 0.64, 0.2, 16);
-  const energyMat = new THREE.MeshStandardMaterial({
+  const energyMat = new THREE.MeshToonMaterial({
     color: bey.palette.secondary,
-    roughness: 0.16,
-    metalness: 0.3,
+    gradientMap,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.94,
   });
   const energyMesh = new THREE.Mesh(energyGeo, energyMat);
   energyMesh.position.y = 0.82;
@@ -311,16 +341,16 @@ export function buildBeyModel3D(
   chipTex.anisotropy = maxAniso;
   const chipSides = bey.generation === 'METAL' ? 6 : bey.generation === 'X' ? 3 : 8;
   const coreGeo = new THREE.CylinderGeometry(outerR * 0.36, outerR * 0.38, 0.18, chipSides);
-  const coreMat = new THREE.MeshStandardMaterial({
+  const coreMat = new THREE.MeshToonMaterial({
     map: chipTex,
-    roughness: 0.24,
-    metalness: 0.45,
+    gradientMap,
     emissive: new THREE.Color(bey.palette.accent),
-    emissiveIntensity: 0.04,
+    emissiveIntensity: 0.05,
   });
   const coreMesh = new THREE.Mesh(coreGeo, coreMat);
   coreMesh.position.y = 0.98;
   coreMesh.castShadow = true;
+  addInkOutline(coreMesh, 1.07, materials);
   spinGroup.add(coreMesh);
   geometries.push(coreGeo);
   materials.push(coreMat);

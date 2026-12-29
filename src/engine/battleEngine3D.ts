@@ -36,6 +36,7 @@ import {
   disposeBeyModel3D,
   type BeyModel3D,
 } from '../utils/beyModel3D';
+import type {NetBattleSnapshot, NetFighterState, P2PRole} from '../utils/p2pClient';
 
 export type CameraMode = 'DYNAMIC' | 'TOPDOWN' | 'ACTION' | 'FREE';
 
@@ -398,6 +399,11 @@ export class BattleEngine3D {
 
   // Controls
   private keys = new Set<string>();
+  private netRole: P2PRole = null;
+  private remoteKeys = {left: false, right: false, up: false, down: false};
+  private guestSnapTarget: NetBattleSnapshot | null = null;
+  private lastGuestCutInTs = 0;
+  private lastGuestPhase: BattlePhase = 'SETUP';
   private resizeObserver: ResizeObserver;
   private onPointerMove = (e: PointerEvent) => {
     if (!this.isOrbitDragging || this.cameraMode !== 'FREE') return;
@@ -485,9 +491,9 @@ export class BattleEngine3D {
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(w, h),
-        0.2,
-        0.28,
-        0.94
+        0.16,
+        0.24,
+        0.96
       );
       this.composer.addPass(this.bloomPass);
     }
@@ -995,8 +1001,8 @@ export class BattleEngine3D {
     const activeSpin: ActiveSpin =
       bey.spin === 'DUAL' ? spinChoice : bey.spin === 'LEFT' ? 'LEFT' : 'RIGHT';
     const maxRpm = Math.round(
-      (7800 + bey.stats.stamina * 38 + syn.staminaBonus * 26) *
-        (0.92 + syn.powerMult * 0.16)
+      (11500 + bey.stats.stamina * 55 + syn.staminaBonus * 32) *
+        (0.94 + syn.powerMult * 0.14)
     );
     const mass = 0.85 + bey.stats.weight * 0.0085;
     const sideHex = side === 0 ? '#38BDF8' : '#F43F5E';
@@ -1174,6 +1180,173 @@ export class BattleEngine3D {
     else this.keys.delete(code);
   }
 
+  public setNetRole(role: P2PRole) {
+    this.netRole = role;
+    if (!role) {
+      this.guestSnapTarget = null;
+      this.remoteKeys = {left: false, right: false, up: false, down: false};
+    }
+  }
+
+  public setRemoteInput(keys: {left: boolean; right: boolean; up: boolean; down: boolean}) {
+    this.remoteKeys = keys;
+  }
+
+  public applyRemoteLaunch(
+    side: 0 | 1,
+    input: {power: number; angleRad: number; spinChoice: ActiveSpin}
+  ) {
+    const launch: LaunchInput = {
+      angleDeg: ((input.angleRad * 180) / Math.PI + 360) % 360,
+      power: input.power,
+      spinChoice: input.spinChoice,
+    };
+    if (side === 1) {
+      this.p2Launch = launch;
+      if (this.p2.bey.spin === 'DUAL') {
+        this.p2.activeSpin = input.spinChoice;
+      }
+      if (this.phase === 'SETUP') {
+        this.launchRound(this.p1Launch, true);
+      }
+    } else {
+      this.launchRound(launch, true);
+    }
+  }
+
+  private packFighterState(f: Fighter3D): NetFighterState {
+    return {
+      x: f.x,
+      y: f.y,
+      z: f.z,
+      vx: f.vx,
+      vz: f.vz,
+      vy: f.vy,
+      hopY: f.hopY,
+      hopVy: f.hopVy,
+      angle: f.angle,
+      rpm: f.rpm,
+      maxRpm: f.maxRpm,
+      burst: f.burst,
+      special: f.special,
+      awakening: f.awakening,
+      isAwakened: f.isAwakened,
+      awakened: f.awakened,
+      activeSpin: f.activeSpin,
+      mode: f.mode,
+      engineGearReady: f.engineGearReady,
+      engineGearActive: f.engineGearActive,
+      xDashTimer: f.xDashTimer,
+      avatarTimer: f.avatarTimer,
+      isBurst: f.isBurst,
+      isOut: f.isOut,
+      outReason: f.outReason,
+    };
+  }
+
+  public getNetState(): NetBattleSnapshot {
+    return {
+      phase: this.phase,
+      round: this.round,
+      p1Score: this.p1Score,
+      p2Score: this.p2Score,
+      elapsedSec: this.elapsedSec,
+      countdownLabel: this.countdownLabel,
+      arenaTheme: this.arenaTheme,
+      matchWinner: this.matchWinner,
+      lastResult: this.lastResult,
+      cutIn: this.cutIn,
+      p1: this.packFighterState(this.p1),
+      p2: this.packFighterState(this.p2),
+    };
+  }
+
+  public applyNetState(snap: NetBattleSnapshot) {
+    if (this.netRole !== 'guest') return;
+    const prevPhase = this.lastGuestPhase;
+    this.guestSnapTarget = snap;
+    this.phase = snap.phase;
+    this.round = snap.round;
+    this.p1Score = snap.p1Score;
+    this.p2Score = snap.p2Score;
+    this.elapsedSec = snap.elapsedSec;
+    this.countdownLabel = snap.countdownLabel;
+    this.matchWinner = snap.matchWinner;
+    this.lastResult = snap.lastResult;
+
+    if (snap.arenaTheme !== this.arenaTheme) {
+      this.setArenaTheme(snap.arenaTheme as ArenaTheme);
+    }
+
+    if (snap.cutIn && snap.cutIn.timestamp !== this.lastGuestCutInTs) {
+      this.lastGuestCutInTs = snap.cutIn.timestamp;
+      this.cutIn = snap.cutIn;
+      this.cutInTimer = snap.cutIn.mode === 'SPLIT' ? 1.25 : 1.08;
+      this.triggerFlash(0.65, snap.cutIn.color);
+      this.speedLines = Math.max(this.speedLines, 0.85);
+      this.camZoomKick = Math.max(this.camZoomKick, 0.72);
+      soundEngine.playSpecial();
+    } else if (!snap.cutIn) {
+      this.cutIn = null;
+    }
+
+    if (prevPhase !== snap.phase) {
+      if (snap.phase === 'FIGHTING' && prevPhase === 'COUNTDOWN') {
+        soundEngine.playCountdownBeep(true);
+        soundEngine.playLaunch();
+        this.camZoomKick = 0.75;
+        this.camShake = 0.45;
+      } else if (snap.phase === 'ROUND_END' || snap.phase === 'MATCH_END') {
+        soundEngine.playVictory();
+        if (snap.phase === 'MATCH_END' && snap.matchWinner !== null) {
+          this.callbacks.onMatchEnd(
+            snap.matchWinner,
+            snap.p1Score,
+            snap.p2Score,
+            [...this.roundFinishes]
+          );
+        }
+      } else if (snap.phase === 'SETUP') {
+        this.clearBurstPieces();
+        this.p1.model.root.visible = true;
+        this.p2.model.root.visible = true;
+        (this.victoryBeam.material as THREE.MeshBasicMaterial).opacity = 0;
+      }
+      this.lastGuestPhase = snap.phase;
+    }
+
+    const syncInstant = (f: Fighter3D, s: NetFighterState) => {
+      const wasBurst = f.isBurst;
+      f.maxRpm = s.maxRpm;
+      f.rpm = s.rpm;
+      f.burst = s.burst;
+      f.special = s.special;
+      f.awakening = s.awakening;
+      f.isAwakened = s.isAwakened;
+      f.awakened = s.awakened;
+      f.activeSpin = s.activeSpin;
+      f.mode = s.mode;
+      f.engineGearReady = s.engineGearReady;
+      f.engineGearActive = s.engineGearActive;
+      f.xDashTimer = s.xDashTimer;
+      f.avatarTimer = s.avatarTimer;
+      f.isOut = s.isOut;
+      f.outReason = s.outReason;
+      f.vx = s.vx;
+      f.vz = s.vz;
+      f.vy = s.vy;
+      if (s.isBurst && !wasBurst) {
+        this.triggerBurst(f);
+      } else if (!s.isBurst && wasBurst) {
+        f.isBurst = false;
+        f.model.root.visible = true;
+      }
+    };
+    syncInstant(this.p1, snap.p1);
+    syncInstant(this.p2, snap.p2);
+    this.emitHud();
+  }
+
   public handleResize() {
     if (this.disposed) return;
     const w = Math.max(this.container.clientWidth, 1);
@@ -1299,21 +1472,23 @@ export class BattleEngine3D {
     this.emitHud();
   }
 
-  public launchRound(p1Input: LaunchInput) {
+  public launchRound(p1Input: LaunchInput, keepExistingP2 = false) {
     if (this.phase !== 'SETUP') return;
     this.p1Launch = p1Input;
-    const diffMult =
-      this.difficulty === 'MASTER'
-        ? 1.02
-        : this.difficulty === 'HARD'
-          ? 0.96
-          : this.difficulty === 'NORMAL'
-            ? 0.88
-            : 0.78;
-    this.p2Launch = {
-      angleDeg: (p1Input.angleDeg + 165 + (Math.random() - 0.5) * 35) % 360,
-      power: diffMult + Math.random() * 0.1,
-    };
+    if (!keepExistingP2) {
+      const diffMult =
+        this.difficulty === 'MASTER'
+          ? 1.02
+          : this.difficulty === 'HARD'
+            ? 0.96
+            : this.difficulty === 'NORMAL'
+              ? 0.88
+              : 0.78;
+      this.p2Launch = {
+        angleDeg: (p1Input.angleDeg + 165 + (Math.random() - 0.5) * 35) % 360,
+        power: diffMult + Math.random() * 0.1,
+      };
+    }
     if (p1Input.spinChoice && this.p1.bey.spin === 'DUAL') {
       this.p1.activeSpin = p1Input.spinChoice;
     }
@@ -1377,7 +1552,7 @@ export class BattleEngine3D {
     const tz = Math.cos(rad) * spinSign;
     f.vx = tx * base * 0.84 - Math.cos(rad) * base * 0.54;
     f.vz = tz * base * 0.84 - Math.sin(rad) * base * 0.54;
-    f.rpm = Math.round(f.maxRpm * Math.min(1.12, 0.65 + input.power * 0.42));
+    f.rpm = Math.round(f.maxRpm * Math.min(1.12, 0.86 + input.power * 0.24));
 
     f.avatarTimer = 1.6;
     this.spawnRing(f.x, f.y + 0.25, f.z, f.bey.palette.accent, 5.2);
@@ -1435,7 +1610,7 @@ export class BattleEngine3D {
       timestamp: performance.now(),
       mode: 'SPECIAL',
     };
-    this.cutInTimer = 1.55;
+    this.cutInTimer = 1.08;
 
     // 공중 낙하 / 유성 강하 계열 기술 (슈팅 스타 어택 · 스타게이저 · 메테오 샤워 등)
     const moveText = `${f.bey.specialMove} ${f.bey.moveJp ?? ''}`;
@@ -1539,8 +1714,8 @@ export class BattleEngine3D {
       timestamp: performance.now(),
       mode: 'SUMMON',
     };
-    this.cutInTimer = 1.25;
-    this.emitComicPop(f.x, f.y + 2.5, f.z, f.bey.avatarName ? `${f.bey.avatarName.split(' ')[0]}!!` : '소환!!', el.glow, 1.5);
+    this.cutInTimer = 1.05;
+    this.emitComicPop(f.x, f.y + 2.5, f.z, f.bey.avatarName ? `${f.bey.avatarName.split(' ')[0]}!!` : '소환!!', el.glow, 1.15);
     this.emitHud();
   }
 
@@ -1581,7 +1756,7 @@ export class BattleEngine3D {
       timestamp: performance.now(),
       mode: 'SPLIT',
     };
-    this.cutInTimer = 1.75;
+    this.cutInTimer = 1.25;
 
     // Dramatic meteor drop + twin cross slash + beams + spikes + ground crack!
     this.spawnMeteor(opp.x, opp.y, opp.z, el);
@@ -1766,6 +1941,31 @@ export class BattleEngine3D {
 
     this.aimArrow.visible = this.phase === 'SETUP';
 
+    if (this.netRole === 'guest') {
+      const snap = this.guestSnapTarget;
+      const lerpFighter = (f: Fighter3D, s: NetFighterState | undefined) => {
+        if (!s) return;
+        const t = Math.min(1, realDt * 18);
+        f.x = THREE.MathUtils.lerp(f.x, s.x, t);
+        f.y = THREE.MathUtils.lerp(f.y, s.y, t);
+        f.z = THREE.MathUtils.lerp(f.z, s.z, t);
+        f.hopY = THREE.MathUtils.lerp(f.hopY, s.hopY, t);
+        f.angle += (f.activeSpin === 'LEFT' ? -1 : 1) * (f.rpm / 220) * realDt;
+        f.wobblePhase += realDt * 16;
+      };
+      lerpFighter(this.p1, snap?.p1);
+      lerpFighter(this.p2, snap?.p2);
+      this.syncModelTransform(this.p1, realDt);
+      this.syncModelTransform(this.p2, realDt);
+      if (this.phase === 'FIGHTING') {
+        this.updateTrail(this.p1);
+        this.updateTrail(this.p2);
+      }
+      this.updateVfx(realDt);
+      this.updateCamera(realDt);
+      return;
+    }
+
     if (this.phase === 'SETUP') {
       this.p1.angle += (this.p1.activeSpin === 'LEFT' ? -1 : 1) * realDt * 12;
       this.p2.angle += (this.p2.activeSpin === 'LEFT' ? -1 : 1) * realDt * 12;
@@ -1895,12 +2095,13 @@ export class BattleEngine3D {
     f.awakening = Math.min(100, f.awakening + dt * (f.isAwakened ? 0 : 4.2));
 
     // Awakening System (`황금빛/붉은빛/푸른빛/검은빛 각성` + `아바타 진화`!)
-    if (!f.isAwakened && (f.awakening >= 100 || (rpmRatio < 0.32 && rpmRatio > 0.05 && this.elapsedSec > 8))) {
+    if (!f.isAwakened && (f.awakening >= 100 || (rpmRatio < 0.34 && rpmRatio > 0.05 && this.elapsedSec > 12))) {
       f.isAwakened = true;
       f.awakened = true;
       f.awakening = 100;
       f.avatarTimer = 4.2;
-      f.rpm = Math.min(f.maxRpm * 1.12, f.rpm + 680);
+      f.rpm = Math.min(f.maxRpm * 1.12, f.rpm + 1400);
+      f.burst = Math.max(0, f.burst - 22);
       f.hopVy = 6.2;
       const el = f.element;
       this.spawnPillar(f.x, f.y, f.z, el.glow);
@@ -1920,7 +2121,7 @@ export class BattleEngine3D {
         timestamp: performance.now(),
         mode: 'AWAKEN',
       };
-      this.cutInTimer = 1.25;
+      this.cutInTimer = 1.05;
       this.callbacks.onCallout?.(`${f.bey.name} ${label}`, el.glow);
       soundEngine.playXDash();
     }
@@ -1987,6 +2188,20 @@ export class BattleEngine3D {
       if (this.keys.has('KeyL')) sx += 1;
       if (this.keys.has('KeyI')) sz -= 1;
       if (this.keys.has('KeyK')) sz += 1;
+      if (sx !== 0 || sz !== 0) {
+        const l = Math.hypot(sx, sz);
+        const force = 8.4 + f.synergyControlBonus * 0.09;
+        f.vx += (sx / l) * force * dt;
+        f.vz += (sz / l) * force * dt;
+      }
+    }
+    if (f.side === 1 && this.mode === 'ONLINE_P2P') {
+      let sx = 0;
+      let sz = 0;
+      if (this.remoteKeys.left) sx -= 1;
+      if (this.remoteKeys.right) sx += 1;
+      if (this.remoteKeys.up) sz -= 1;
+      if (this.remoteKeys.down) sz += 1;
       if (sx !== 0 || sz !== 0) {
         const l = Math.hypot(sx, sz);
         const force = 8.4 + f.synergyControlBonus * 0.09;
@@ -2075,13 +2290,13 @@ export class BattleEngine3D {
     f.x += f.vx * dt;
     f.z += f.vz * dt;
 
-    // Spin decay (balanced so rounds last an exciting 35-65 seconds!)
+    // Spin decay (balanced so rounds last an exciting 50-90 seconds!)
     const staminaBonus = f.bey.abilities.includes('STAMINA') ? 0.72 : 1;
     const baseDecay =
-      (58 - f.bey.stats.stamina * 0.28) * staminaBonus * modeStamina;
-    f.rpm = Math.max(0, f.rpm - (baseDecay + (dist > STADIUM_R - 1.4 ? 14 : 0)) * dt);
+      (28 - f.bey.stats.stamina * 0.14) * staminaBonus * modeStamina;
+    f.rpm = Math.max(0, f.rpm - (baseDecay + (dist > STADIUM_R - 1.4 ? 6 : 0)) * dt);
 
-    // Boundary & Knockout Pockets (prevent premature 3s ring-outs!)
+    // Boundary & Knockout Pockets (protect early game so duels build up drama!)
     const newDist = Math.hypot(f.x, f.z) || 0.001;
     const angle = Math.atan2(f.z, f.x);
     if (newDist + f.radius > STADIUM_R) {
@@ -2092,10 +2307,9 @@ export class BattleEngine3D {
         return diff < p.halfWidth;
       });
       const canKo =
-        this.elapsedSec > 8.5 &&
-        (radialSpeed > 16.5 ||
-          (opp.xDashTimer > 0.08 && radialSpeed > 12.2) ||
-          (rpmRatio < 0.5 && radialSpeed > 13.0));
+        this.elapsedSec > 16 &&
+        (rpmRatio < 0.34 ||
+          (opp.xDashTimer > 0.1 && rpmRatio < 0.6 && radialSpeed > 21));
       if (hitPocket && canKo) {
         f.isOut = true;
         f.outReason =
@@ -2256,7 +2470,7 @@ export class BattleEngine3D {
     b.vz -= nx * kick;
 
     if (this.clashCooldown > 0) return;
-    this.clashCooldown = 0.16;
+    this.clashCooldown = 0.26;
 
     // Increment clash combo!
     this.clashCombo += 1;
@@ -2269,20 +2483,20 @@ export class BattleEngine3D {
     const cy = (a.y + b.y) * 0.5 + 0.72;
     const cz = (a.z + b.z) * 0.5;
 
-    // Balanced RPM & burst loss so battles are long, tense anime duels!
-    a.rpm = Math.max(0, a.rpm - Math.max(22, (impactSpeed * 4.2 * bAtk) / aDef));
-    b.rpm = Math.max(0, b.rpm - Math.max(22, (impactSpeed * 4.2 * aAtk) / bDef));
+    // Balanced RPM & burst loss so battles are long, tense 50-90s anime duels!
+    a.rpm = Math.max(0, a.rpm - Math.max(10, (impactSpeed * 2.0 * bAtk) / aDef));
+    b.rpm = Math.max(0, b.rpm - Math.max(10, (impactSpeed * 2.0 * aAtk) / bDef));
 
     a.burst = Math.min(
       100,
       a.burst +
-        (impactSpeed * 0.26 * bAtk * (b.bey.abilities.includes('BURST') ? 1.38 : 1)) /
+        (impactSpeed * 0.11 * bAtk * (b.bey.abilities.includes('BURST') ? 1.38 : 1)) /
           (0.85 + a.bey.stats.burstRes * 0.011)
     );
     b.burst = Math.min(
       100,
       b.burst +
-        (impactSpeed * 0.26 * aAtk * (a.bey.abilities.includes('BURST') ? 1.38 : 1)) /
+        (impactSpeed * 0.11 * aAtk * (a.bey.abilities.includes('BURST') ? 1.38 : 1)) /
           (0.85 + b.bey.stats.burstRes * 0.011)
     );
 
@@ -2621,9 +2835,13 @@ export class BattleEngine3D {
     scale = 1
   ) {
     if (!this.callbacks.onComicPop) return;
-    _vecC.set(x, y, z).project(this.camera);
-    const xPct = THREE.MathUtils.clamp((_vecC.x * 0.5 + 0.5) * 100, 14, 86);
-    const yPct = THREE.MathUtils.clamp((-_vecC.y * 0.5 + 0.5) * 100, 18, 76);
+    _vecC.set(x, y + 0.9, z).project(this.camera);
+    let xPct = (_vecC.x * 0.5 + 0.5) * 100;
+    let yPct = (-_vecC.y * 0.5 + 0.5) * 100;
+    // Nudge manga SFX away from the center clash box so tops remain unobstructed
+    const pushX = xPct < 50 ? -11 : 11;
+    xPct = THREE.MathUtils.clamp(xPct + pushX, 12, 88);
+    yPct = THREE.MathUtils.clamp(yPct - 8, 16, 70);
     this.callbacks.onComicPop(text, xPct, yPct, color, scale);
   }
 
@@ -3289,18 +3507,18 @@ export class BattleEngine3D {
           : highEnergy * 0.18;
     });
 
-    // Giant Anime Bit-Beast Avatar projection rising high above the spinning top on summon!
+    // Giant Anime Bit-Beast Avatar projection soaring above the stadium behind the spinning top!
     const avatarAlpha = f.isBurst
       ? 0
       : f.avatarTimer > 0
-        ? Math.min(0.48, f.avatarTimer * 0.45)
+        ? Math.min(0.62, f.avatarTimer * 0.52)
         : 0;
     avatarMat.opacity = avatarAlpha;
     if (avatarAlpha > 0.02) {
       const pulse = 1 + Math.sin(this.totalTime * 10) * 0.05;
-      const sz = (5.4 + highEnergy * 2.2) * pulse;
+      const sz = (5.8 + highEnergy * 2.4) * pulse;
       m.avatarSprite.scale.set(sz, sz, 1);
-      m.avatarSprite.position.y = 5.0 + highEnergy * 1.1 + Math.sin(this.totalTime * 4) * 0.2;
+      m.avatarSprite.position.y = 5.4 + highEnergy * 1.4 + Math.sin(this.totalTime * 4) * 0.25;
     }
 
     // Elemental wings flaring behind surging Beyblade without washing over its body
@@ -3459,18 +3677,23 @@ export class BattleEngine3D {
         );
         this.camFovTarget = 50;
       } else if (this.phase === 'FIGHTING') {
-        // Smoothly orbit + track combat center + zoom tight on close clashes!
-        this.camOrbitAngle += dt * 0.14;
+        // Real Beyblade anime cinematography: sweeping low-angle orbit, diving closer during clashes & specials!
+        const dramaBoost =
+          this.cutInTimer > 0 || this.p1.xDashTimer > 0 || this.p2.xDashTimer > 0 ? 1 : 0;
+        this.camOrbitAngle += dt * (dramaBoost ? 0.36 : 0.19);
         const zoomFactor = THREE.MathUtils.clamp((sep - 2.5) / 14, 0, 1);
-        const dist = 14.5 + zoomFactor * 6.5 - this.camZoomKick * 4.5;
-        const height = 10.5 + zoomFactor * 4.2 - this.camZoomKick * 3.0;
-        this.camDesiredTarget.set(midX * 0.55, midY, midZ * 0.55);
+        const dist = 12.6 + zoomFactor * 6.0 - this.camZoomKick * 4.2 - dramaBoost * 1.8;
+        const height = 7.4 + zoomFactor * 3.8 - this.camZoomKick * 2.6 - dramaBoost * 1.9;
+        // Look slightly above the bowl plane when avatars soar so spirits frame cleanly in view
+        const avatarBoost =
+          Math.max(this.p1.avatarTimer, this.p2.avatarTimer) > 0.2 ? 0.9 : 0;
+        this.camDesiredTarget.set(midX * 0.58, midY + avatarBoost, midZ * 0.58);
         this.camDesiredPos.set(
-          midX * 0.35 + Math.sin(this.camOrbitAngle) * dist,
-          height,
-          midZ * 0.35 + Math.cos(this.camOrbitAngle) * dist
+          midX * 0.38 + Math.sin(this.camOrbitAngle) * dist,
+          Math.max(4.4, height),
+          midZ * 0.38 + Math.cos(this.camOrbitAngle) * dist
         );
-        this.camFovTarget = 46 + this.camZoomKick * 11;
+        this.camFovTarget = 46 + this.camZoomKick * 12 + dramaBoost * 4;
       } else {
         // ROUND_END / MATCH_END cinematic victory orbit
         this.camOrbitAngle += dt * 0.38;

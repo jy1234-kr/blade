@@ -101,7 +101,7 @@ export interface LauncherData {
 
 export type GameView = 'HOME' | 'ARENA' | 'BEYS' | 'LAUNCHERS' | 'RECORDS';
 
-export type BattleMode = 'CPU' | 'LOCAL_2P' | 'AUTO';
+export type BattleMode = 'CPU' | 'LOCAL_2P' | 'AUTO' | 'ONLINE_P2P';
 
 export type CpuDifficulty = 'EASY' | 'NORMAL' | 'HARD' | 'MASTER';
 
